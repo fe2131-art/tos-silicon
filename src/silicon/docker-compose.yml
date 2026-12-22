@@ -1,0 +1,180 @@
+# ============================================================
+# Silicon Notes 0.1.5 for TOS 7 (#1069)
+# - Upstream: https://github.com/cu/silicon
+#   (Apache-2.0, see upstream-LICENSE.txt; GitHub API says
+#   NOASSERTION, but the LICENSE text itself settles it:
+#   standard Apache-2.0 text, 555 B, sha256
+#   b318be788aa7bf60d6c7994469fe82be98b0d3e05c767b80219a53294b7c4601,
+#   Copyright 2023 Charles Ulrich).
+# - Image: bityard/silicon:0.1.5 on Docker Hub (author
+#   namespace). Measured via the Hub + registry APIs on
+#   2026-12-22: amd64 52,750,252 B
+#   sha256:bd7e78f15be802deb04f3edb83f9b544b7b21310d68c181812491e17fc3a0d59,
+#   arm64 52,242,980 B
+#   sha256:e0857494abd75880e6bf267b7004af3d37d85a54624d725e4819954444298ad4;
+#   manifest index sha256:2bae48627dc1908ac78149c226206bd5fa92a3155ee2c2908d7444cf0c7d4172.
+#   Tag 0.1.5 matches GitHub release 0.1.5 (2024-12-26); it is
+#   the latest release (no 0.1.6 exists; latest is the same
+#   digest). The version tag 0.1.5 is pinned; latest is
+#   prohibited. The bityard namespace is the author's: the
+#   README and the official compose both name
+#   docker.io/bityard/silicon, the repo's own CI builds
+#   linux/amd64+linux/arm64 on tag push and pushes to its
+#   Docker namespace, and the image created times
+#   (2024-12-26T14:41/14:42Z) match the 0.1.5 release
+#   (14:49Z). See research/terramaster-apps-1069.md section 2.
+# - License: Apache-2.0. No commercial carve-out / BSL / SSPL.
+# - Single container, one published port: Web UI on 5000
+#   inside, 19684 on the NAS (the x-app-meta web port).
+#   Plain HTTP, no TLS. SQLite (silicon.sqlite) in the
+#   instance dir, no external DB / broker. No docker.sock.
+# - Data: /home/silicon/instance holds silicon.sqlite and
+#   secret.key (mode 600, random at first start). That is the
+#   only place the app writes (create_app writes the DB and
+#   the key into INSTANCE_PATH and nothing else; no $HOME,
+#   /silicon or /tmp writes).
+# - Non-root: the image already runs as its own non-root user
+#   (silicon, uid 5000; config blob User "silicon") and its
+#   stock entrypoint (/entrypoint.sh, set -e) contains no root
+#   operation at all (flask init-db, then eval exec "$@").
+#   This package runs it as uid 1000:1000 (project
+#   convention) with a thin inline wrapper that only adds the
+#   D18 probe (live-dir fallback when the instance dir is not
+#   writable) and HOME=/tmp, then calls the stock entrypoint
+#   with the image CMD spelled out (compose entrypoint
+#   replaces ENTRYPOINT, so "$@" would be empty here). No
+#   capabilities are added, no privileged, no host network,
+#   no docker.sock. Port 5000 needs no capability (it is not
+#   a privileged port). SECRET_KEY is NOT set in compose (a
+#   literal secret would violate F10); the app generates one
+#   into the instance dir on first start.
+# - Auth (S4): there is NO built-in authentication at all
+#   (upstream design, stated in the README). Anyone who can
+#   reach the port can read, edit and delete pages, so keep
+#   it on a trusted LAN and never expose it directly to the
+#   internet. Disclosed in all 26 langs.
+# - Telemetry / external calls (C8): NO telemetry SDK, no
+#   update check, no external calls at all (checked in
+#   __init__.py / commands.py / db.py / views.py /
+#   render_md.py: no requests / urllib / httpx / analytics).
+#   Pages, editing, search (FTS5) and history are all local
+#   SQLite. Disclosed in .lang.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable and is usable for the live-dir
+#   fallback.
+# - Healthcheck: the image ships one (curl
+#   http://localhost:5000/view/home, interval 30s,
+#   timeout 5s, start-period 10s, retries 3). Compose repeats
+#   the same probe WITHOUT --fail, on purpose: on a fresh
+#   database /view/home returns 404 (no home page is seeded
+#   -- schema.sql creates tables only), and curl without
+#   --fail exits 0 on any HTTP response, so the probe proves
+#   the app answers. Adding --fail would fail the
+#   healthcheck until somebody creates the first page (the
+#   upstream master Dockerfile added --fail, but the
+#   published 0.1.5 image does not have it). See research
+#   section 7 and the bootcheck Phase D note.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: bityard/silicon:0.1.5
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/instance:/home/silicon/instance
+    ports:
+      - "19684:5000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl http://localhost:5000/view/home || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1069.md section 4).
+    # Runs as uid 1000. The stock ENTRYPOINT
+    # ["/usr/bin/tini", "--", "/entrypoint.sh"] already handles
+    # a non-root start (flask init-db, then eval exec "$@";
+    # no chown, no gosu, no root-only step), so this wrapper
+    # only adds: (a) the instance-dir probe with a live-dir
+    # fallback for the D18 review-lab state (appdata created
+    # root-owned), (b) HOME pointed at /tmp, (c) INSTANCE_PATH
+    # pointed at the live dir in live mode. It then execs the
+    # stock entrypoint with the image CMD spelled out (compose
+    # entrypoint replaces ENTRYPOINT, so "$@" would be empty
+    # here). The third gunicorn argument keeps the literal
+    # single quotes of the image CMD: entrypoint.sh runs
+    # eval "exec $@", which strips them, so gunicorn receives
+    # silicon:create_app() unquoted. Without the quotes, eval
+    # would misread the parentheses as function-definition
+    # syntax. The bind/workers/threads come from the image
+    # default GUNICORN_CMD_ARGS (--bind :5000 --workers 2
+    # --threads 4); the bootcheck harness overrides that env
+    # var to bind its test port.
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Silicon Notes 0.1.5 inline entrypoint.
+        # Stock order (/entrypoint.sh, set -e): export
+        # PATH=/silicon/.venv/bin, flask --app silicon
+        # init-db (creates silicon.sqlite from schema.sql
+        # when missing, no-op when present), then
+        # eval "exec $@" (the gunicorn CMD). The app writes
+        # only to INSTANCE_PATH (silicon.sqlite + secret.key
+        # mode 600); it never writes $HOME, /silicon or /tmp.
+        set -eu
+        # INSTANCE probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when the instance dir is not writable.
+        # On a normal install the appdata instance dir is used.
+        if touch /home/silicon/instance/.wprobe 2>/dev/null; then
+          rm -f /home/silicon/instance/.wprobe
+          INSTANCE=/home/silicon/instance
+          LIVE=0
+        else
+          INSTANCE=/tmp/silicon-live/instance
+          LIVE=1
+          mkdir -p "$$INSTANCE"
+          # Take in readable existing files first, so an
+          # upgrade keeps its database and key. cp -r (not -a)
+          # so ownership is not preserved: as uid 1000, cp -a
+          # would fail trying to chown to root. Re-add write
+          # permission right after (HabitTrove trap: a 555
+          # source would make the live dir read-only).
+          # secret.key is mode 600: when root-owned it is not
+          # readable and a new key is generated (known D18
+          # limit: sessions from before the fallback are lost,
+          # but no page data is lost).
+          for f in silicon.sqlite secret.key; do
+            if [ -r "/home/silicon/instance/$$f" ] && [ ! -e "$$INSTANCE/$$f" ]; then
+              cp -r "/home/silicon/instance/$$f" "$$INSTANCE/$$f" 2>/dev/null || true
+            fi
+          done
+          chmod -R u+w "$$INSTANCE"
+        fi
+        export INSTANCE_PATH="$$INSTANCE"
+        # HOME must point somewhere writable: /home/silicon
+        # is the image user's home (uid 5000 owned); in live
+        # mode the live dir. The app itself never writes $HOME,
+        # but Flask / gunicorn must not trip over it.
+        if [ "$$LIVE" = "1" ]; then
+          export HOME=/tmp/silicon-live
+        else
+          export HOME=/tmp
+        fi
+        # tini is the image's own init (PID 1 reaping +
+        # signal forwarding). The quoted third argument
+        # reproduces the image CMD exactly (see header).
+        exec /usr/bin/tini -- /entrypoint.sh /silicon/.venv/bin/gunicorn --worker-tmp-dir /dev/shm "'silicon:create_app()'"
+x-app-meta:
+  web:
+    port: 19684
+    protocol: http
